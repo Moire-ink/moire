@@ -1,0 +1,26 @@
+{
+  "chainId": 57073,
+  "rehearsal": false,
+  "complete": true,
+  "startBlock": 64549692,
+  "deployer": "0x1ED307B356b6298bcf8B0c60fABf39509f27dEe0",
+  "relaySigner": "0x81222F0DfCe182389ba9C1297BFAfad16E2EE5DC",
+  "keepers": [
+    "0x660627d0abFBB861865F1879e1f19A85967907d6"
+  ],
+  "minSeed": "20000000",
+  "platformFeeBps": 1000,
+  "endpoint": "0x05ec92D78ED421f3D3Ada77FFdE167106565974E",
+  "clearinghouse": "0xD218103918C19D0A10cf35300E4CfAfbD444c5fE",
+  "code": "0xa2eb94940931b8fd5c73bdea3280cfdbe2e88212f5d998ce5135cdf8b458d73b",
+  "libraries": {
+    "NadoLib": "0xdc0d9d74257760a3218d45add374314dead528e9",
+    "RedemptionQueue": "0xbdff19611e5683f4b43c8ef1154b8c04508d6bb6",
+    "VaultProfile": "0x5207a4fbd74e129fe25d5e60ade1ec7eb1fb6141"
+  },
+  "admin": "0x724204e9613e94c404c7addcf933ba99bdf28b93",
+  "levelManager": "0xb507c6ef0b9a4676dc7095dea2b01ba1ad82fe69",
+  "factory": "0x622ae02ebfe892b9c71d8a4c9d9d9c9b89819f17",
+  "boostManager": "0xef7f532f6237263bb424afe4822304fdbe27fff2",
+  "vaultImplementation": "0x7E9609fD699570de686e595F45872fEa88F025Ab"
+}

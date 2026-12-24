@@ -1,0 +1,8 @@
+/** Nado on Ink mainnet, chain 57073. */
+export const INK = {
+  endpoint: "0x05ec92D78ED421f3D3Ada77FFdE167106565974E",
+  clearinghouse: "0xD218103918C19D0A10cf35300E4CfAfbD444c5fE",
+  spotEngine: "0xFcD94770B95fd9Cc67143132BB172EB17A0907fE",
+  perpEngine: "0xF8599D58d1137fC56EcDd9C16ee139C8BDf96da1",
+  usdt0: "0x0200C29006150606B650577BBE7B6248F58470c1",
+} as const;

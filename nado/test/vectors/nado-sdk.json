@@ -1,0 +1,128 @@
+{
+ "source": "@nadohq/shared@0.96.0 output for the message examples in docs.nado.xyz signing/examples",
+ "key": "0x589157998c36f969b31da3ec00153ad2b3aacf2f5d2dd5e14debb08e68f6e050",
+ "address": "0xb6Aa961AcF17dE209012FE868d940b73Ffe8B180",
+ "cases": [
+  {
+   "requestType": "place_order",
+   "chainId": 763373,
+   "verifyingContract": "0x0000000000000000000000000000000000000001",
+   "values": {
+    "sender": "0x841fe4876763357975d60da128d8a54bb045d76a64656661756c740000000000",
+    "priceX18": "28898000000000000000000",
+    "amount": "-10000000000000000",
+    "expiration": "4611687701117784255",
+    "nonce": "1764428860167815857",
+    "appendix": "1537"
+   },
+   "signature": "0x4c633601fba564c6c4bb612c935ce85616c51dc8b77b85dd02f29347c780288a7e1c36286e56c4819589de805ecae0a16b50bf64ce86200a8fa7231f359da4421c"
+  },
+  {
+   "requestType": "cancel_orders",
+   "chainId": 763373,
+   "verifyingContract": "0xbf16e41fb4ac9922545bfc1500f67064dc2dcc3b",
+   "values": {
+    "sender": "0x841fe4876763357975d60da128d8a54bb045d76a64656661756c740000000000",
+    "productIds": [
+     4
+    ],
+    "digests": [
+     "0x51ba8762bc5f77957a4e896dba34e17b553b872c618ffb83dba54878796f2821"
+    ],
+    "nonce": "1"
+   },
+   "signature": "0x533bfaecf00101f142c173edee06efcae967b10dc8944b7c479dc839044961394abd5e0d6069bb64445cb158d0d0553e5c9704704ac31b564f91aeaf9e8ff5631c"
+  },
+  {
+   "requestType": "cancel_product_orders",
+   "chainId": 763373,
+   "verifyingContract": "0xbf16e41fb4ac9922545bfc1500f67064dc2dcc3b",
+   "values": {
+    "sender": "0x841fe4876763357975d60da128d8a54bb045d76a64656661756c740000000000",
+    "productIds": [
+     1,
+     2
+    ],
+    "nonce": "1"
+   },
+   "signature": "0x9e1307a385e1fd43982e274549048152e1a38a9cd20ecd10feb9e14382a712a66f608f6da9d2dfc2aaccc4a5ae4a74e4f5f9be43794a578e11495879557630261c"
+  },
+  {
+   "requestType": "add_order_signer",
+   "chainId": 763373,
+   "verifyingContract": "0xbf16e41fb4ac9922545bfc1500f67064dc2dcc3b",
+   "values": {
+    "sender": "0x841fe4876763357975d60da128d8a54bb045d76a64656661756c740000000000",
+    "signer": "0x12a0b4888021576eb10a67616dd3dd3d9ce206b6000000000000000000000000",
+    "nonce": "1"
+   },
+   "signature": "0x8a9311c3c96aa5f141911e88c86c8a48eeef297f6f610c413ab8543ff80fcec51f57c48bb7998aa31e935398c2fb75436249514a282065c124d213c592dbe16b1b"
+  },
+  {
+   "requestType": "delete_order_signer",
+   "chainId": 763373,
+   "verifyingContract": "0xbf16e41fb4ac9922545bfc1500f67064dc2dcc3b",
+   "values": {
+    "sender": "0x841fe4876763357975d60da128d8a54bb045d76a64656661756c740000000000",
+    "signer": "0x12a0b4888021576eb10a67616dd3dd3d9ce206b6000000000000000000000000",
+    "nonce": "2"
+   },
+   "signature": "0x51c679f33539522fe93d02a0cd1f4017cbccf46b4388e6a6fb8463e3bd026e79589ff03b08c3fc2db1e7f1b5fb4d0ed979cb57a3752b967b03f89534cd282e5b1c"
+  }
+ ],
+ "orderDigest": "0xff47424fb07ed9221909fdc665066f6b5b14fdcc2490c09ae274ea62472ad06e",
+ "appendix": [
+  {
+   "in": {
+    "orderExecutionType": "default"
+   },
+   "out": "1"
+  },
+  {
+   "in": {
+    "orderExecutionType": "ioc"
+   },
+   "out": "513"
+  },
+  {
+   "in": {
+    "orderExecutionType": "fok"
+   },
+   "out": "1025"
+  },
+  {
+   "in": {
+    "orderExecutionType": "post_only"
+   },
+   "out": "1537"
+  },
+  {
+   "in": {
+    "orderExecutionType": "ioc",
+    "reduceOnly": true
+   },
+   "out": "2561"
+  },
+  {
+   "in": {
+    "orderExecutionType": "ioc",
+    "reduceOnly": true,
+    "builder": {
+     "builderId": 7,
+     "builderFeeRate": 5
+    }
+   },
+   "out": "1971699226511873"
+  },
+  {
+   "in": {
+    "orderExecutionType": "post_only",
+    "builder": {
+     "builderId": 65535,
+     "builderFeeRate": 1023
+    }
+   },
+   "out": "18446743798831646209"
+  }
+ ]
+}
