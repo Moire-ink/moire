@@ -1,51 +1,97 @@
+<p align="center">
+  <a href="https://moiretrade.ink"><img src="assets/banner.jpg" alt="moire: tokenized trader vaults. On Nado, built on Ink." width="100%"></a>
+</p>
+
+<p align="center">
+  <a href="https://moiretrade.ink">Site</a> ·
+  <a href="https://moiretrade.ink/docs">Docs</a> ·
+  <a href="https://x.com/moireink">X</a> ·
+  <a href="relay/API.md">API</a> ·
+  <a href="mailto:support@moiretrade.ink">support@moiretrade.ink</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Moire-ink/moire/actions/workflows/ci.yml"><img src="https://github.com/Moire-ink/moire/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
+
 # moire
 
-Trader vaults on [Nado](https://nado.xyz), on Ink mainnet. A trader opens a vault, people deposit USDT0, and the vault trades perps on Nado from its own subaccount. Depositors hold a share token and leave at the vault's net asset value.
+A trader opens a vault, people deposit USDT0, and the vault trades perps on [Nado](https://nado.xyz) from an account of its own. Depositors hold a share token, priced at the vault's net asset value, and ask to leave whenever they want.
 
-Site: https://moiretrade.ink · Docs: https://moiretrade.ink/docs · X: https://x.com/moireink · support@moiretrade.ink
+The trader never holds a key to the account. They sign what they want to do, and the relay checks it against the vault's limits before anything reaches the exchange. This repository has both halves: the contracts that hold the money and the backend that places the orders.
 
-**The contracts have not been audited.**
+> **The contracts have not been audited.** You can lose part of a deposit or all of it. The [risk page](https://moiretrade.ink/docs/risk) says how, and whom you have to trust.
 
-## What is here
+## How it works
 
-| Folder | Contents |
-|---|---|
-| [`contracts/`](contracts) | The vault contracts deployed on Ink, their deployment scripts and tests. Start with [its README](contracts/README.md). |
-| [`nado/`](nado) | How we talk to Nado: order signing, the order appendix, and the HTTP and WebSocket clients. |
+```mermaid
+flowchart LR
+    D([Depositor]) -- "USDT0 in, shares out" --> V
+    T([Trader]) -- "signed order intent" --> R
+    subgraph Ink
+        V[TraderVault<br/>shares, NAV, fees, exits]
+        N[Nado contracts<br/>collateral, positions]
+    end
+    subgraph Backend
+        R[Relay<br/>risk checks, signing]
+        K[Keeper<br/>pricing, exits, stops]
+    end
+    X[Nado order book]
+    V <-- "collateral" --> N
+    R -- "signed order" --> X
+    X -- "fills" --> N
+    K -- "settle" --> V
+    K -- "reduce to pay exits" --> X
+```
 
-The website and the order relay, with its risk rules, are not in this repository.
+- **One vault, one Nado account.** The vault contract owns the account. Withdrawals from Nado can only arrive at the vault.
+- **Deposits and exits are priced in rounds** of at least 30 minutes, from the balances and prices in Nado's own contracts. Nobody can send in a price.
+- **Every order is checked first**: price against oracle and book, size against depth and open interest, leverage, losses to spread and slippage, and whether losses keep going to the same counterparty.
+- **Exits come first.** If a vault lacks free cash, the keeper reduces positions to pay those who leave. How long that takes depends on the market and on Nado.
+- **The code of a vault cannot be changed**, by us or by anybody else.
 
-## How it uses Nado
+## Repository
 
-- **Each vault is its own Nado account.** The vault contract owns the default subaccount, deposits collateral and asks for withdrawals through Nado's endpoint. See `contracts/contracts/nado/`.
-- **Trading goes through a linked signer.** The vault links a trading key held by our relay. The trader signs an order intent; the relay checks it against the vault's limits, signs the Nado order and sends it. The trader never holds a key to the account.
-- **Builder attribution is in the order appendix.** `makeAppendix` in `nado/src/nado/sign.ts` writes the builder ID (bits 48 and up) and the fee rate (from bit 38, in units of 0.1 bps). The tests compare it with output of Nado's own SDK.
+| Folder | What it is | Start here |
+|---|---|---|
+| [`contracts/`](contracts) | Vaults, factory, levels and boosts in Solidity, with deployment scripts, unit, invariant and fork tests | [contracts/README.md](contracts/README.md) |
+| [`relay/`](relay) | The backend: order checks and signing, keeper, stops and the HTTP API, in TypeScript | [relay/README.md](relay/README.md) |
 
-## Deployed on Ink (chain 57073)
+## Deployed on Ink
+
+Chain ID 57073. The source of every contract is verified in the explorer.
 
 | Contract | Address |
 |---|---|
-| VaultFactory | `0x4f41917e769a9705aa5257084b105ad6264d9483` |
-| TraderVault (implementation) | `0xf572840712f33330649906E38f25A10C6dF40f8b` |
-| LevelManager | `0xa3df89c616b99044d5beba5126d19f636f44146f` |
-| BoostManager | `0x9862d8e772a1518f86dba50106dc75de7db9f9f2` |
-| PlatformAdmin | `0x7fa6ee55a6dc57d2ec94c19f7b131e70c21d84cd` |
+| VaultFactory | [`0x4f41917e769a9705aa5257084b105ad6264d9483`](https://explorer.inkonchain.com/address/0x4f41917e769a9705aa5257084b105ad6264d9483?tab=contract) |
+| TraderVault (implementation) | [`0xf572840712f33330649906E38f25A10C6dF40f8b`](https://explorer.inkonchain.com/address/0xf572840712f33330649906E38f25A10C6dF40f8b?tab=contract) |
+| LevelManager | [`0xa3df89c616b99044d5beba5126d19f636f44146f`](https://explorer.inkonchain.com/address/0xa3df89c616b99044d5beba5126d19f636f44146f?tab=contract) |
+| BoostManager | [`0x9862d8e772a1518f86dba50106dc75de7db9f9f2`](https://explorer.inkonchain.com/address/0x9862d8e772a1518f86dba50106dc75de7db9f9f2?tab=contract) |
+| PlatformAdmin | [`0x7fa6ee55a6dc57d2ec94c19f7b131e70c21d84cd`](https://explorer.inkonchain.com/address/0x7fa6ee55a6dc57d2ec94c19f7b131e70c21d84cd?tab=contract) |
 
-Everything the deployment recorded is in [`contracts/deployments/ink.json`](contracts/deployments/ink.json).
+Libraries and settings are in [`contracts/deployments/ink.json`](contracts/deployments/ink.json). A vault is genuine if `isVault(address)` on the factory says so.
 
-## Run the tests
+## How it uses Nado
 
-```
+- **Account.** The vault contract owns the default subaccount, deposits collateral and asks for withdrawals through Nado's endpoint: [`contracts/contracts/nado/`](contracts/contracts/nado).
+- **Trading key.** The vault links a signer that belongs to the relay. It can place and cancel orders; it cannot withdraw.
+- **Builder attribution** is written into the order appendix by `makeAppendix` in [`relay/src/nado/sign.ts`](relay/src/nado/sign.ts). The tests compare signatures and appendices with the output of Nado's own SDK.
+
+## Run it
+
+Contracts need Node 22 or newer, the relay needs Node 24 or newer.
+
+```sh
 cd contracts && npm ci && npm run build && npm run test:unit
-npm run test:fork     # against Nado's deployed code on a fork of Ink
+npm run test:fork     # against Nado's deployed code, on a local fork of Ink
 
-cd nado && npm ci && npm test     # Node 24 or newer
+cd ../relay && npm ci && npm run typecheck && npm test
 ```
 
 ## Security
 
-Please report problems privately to support@moiretrade.ink.
+Please report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT
+`contracts/` is under the [MIT License](LICENSE). `relay/` is under the [Business Source License 1.1](relay/LICENSE): read it, test it and build on it; running it in production needs our permission until it turns into MIT on the date in the file.
