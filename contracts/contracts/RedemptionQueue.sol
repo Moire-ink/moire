@@ -20,7 +20,7 @@ library RedemptionQueue {
         uint256 shares;
         uint256 filled;
         uint256 paid;
-        /// @dev Slow-mode fees this batch caused and has not paid yet
+        /// @dev Slow-mode fees this batch caused and has not paid yet. Only the head of the line has any.
         uint128 fees;
         uint64 maturedAt;
     }
@@ -72,6 +72,8 @@ library RedemptionQueue {
     }
 
     /// @notice Pays from the head of the line with at most `available`, at numerator/denominator assets per share.
+    /// The price includes the fees the head still owes (`feesOwed`), so what counts against `available` is a
+    /// payment after its fees.
     /// @return burned shares paid for, @return spent assets now owed to their former holders
     function pay(Queue storage q, uint256 available, uint256 numerator, uint256 denominator)
         external
@@ -84,16 +86,17 @@ library RedemptionQueue {
             Batch storage batch = q.batches[epoch];
             uint256 shares = batch.shares - batch.filled;
             uint256 assets = shares.mulDiv(numerator, denominator);
-            bool full = assets <= available;
+            // Redeemers cover the withdrawals they cause, up to a tenth of what they get.
+            uint256 fees = Math.min(batch.fees, assets / 10);
+            bool full = assets - fees <= available;
             if (!full) {
                 shares = Math.min(shares, available.mulDiv(denominator, numerator));
                 if (shares == 0) break;
                 assets = shares.mulDiv(numerator, denominator);
+                fees = Math.min(batch.fees, assets / 10);
             }
-            available -= assets;
-            // Redeemers cover the withdrawals they cause, up to a tenth of what they get.
-            uint256 fees = Math.min(batch.fees, assets / 10);
             assets -= fees;
+            available -= assets;
             batch.fees -= uint128(fees);
             batch.filled += shares;
             batch.paid += assets;
@@ -137,6 +140,14 @@ library RedemptionQueue {
     }
 
     // --- views ---
+
+    /// @notice Withdrawal fees the vault has paid to Nado and the head of the line will give back out of its
+    /// payment: at most a tenth of it, at numerator/denominator assets per share.
+    function feesOwed(Queue storage q, uint256 numerator, uint256 denominator) external view returns (uint256) {
+        if (q.head >= q.order.length) return 0;
+        Batch storage batch = q.batches[q.order[q.head]];
+        return Math.min(batch.fees, (batch.shares - batch.filled).mulDiv(numerator, denominator) / 10);
+    }
 
     /// @return unpaid shares still waiting, @return due assets paid but not collected
     function position(Queue storage q, address account) external view returns (uint256 unpaid, uint256 due) {

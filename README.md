@@ -25,11 +25,11 @@ The website and the order relay, with its risk rules, are not in this repository
 
 | Contract | Address |
 |---|---|
-| VaultFactory | `0x622ae02ebfe892b9c71d8a4c9d9d9c9b89819f17` |
-| TraderVault (implementation) | `0x7E9609fD699570de686e595F45872fEa88F025Ab` |
-| LevelManager | `0xb507c6ef0b9a4676dc7095dea2b01ba1ad82fe69` |
-| BoostManager | `0xef7f532f6237263bb424afe4822304fdbe27fff2` |
-| PlatformAdmin | `0x724204e9613e94c404c7addcf933ba99bdf28b93` |
+| VaultFactory | `0x4f41917e769a9705aa5257084b105ad6264d9483` |
+| TraderVault (implementation) | `0xf572840712f33330649906E38f25A10C6dF40f8b` |
+| LevelManager | `0xa3df89c616b99044d5beba5126d19f636f44146f` |
+| BoostManager | `0x9862d8e772a1518f86dba50106dc75de7db9f9f2` |
+| PlatformAdmin | `0x7fa6ee55a6dc57d2ec94c19f7b131e70c21d84cd` |
 
 Everything the deployment recorded is in [`contracts/deployments/ink.json`](contracts/deployments/ink.json).
 

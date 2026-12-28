@@ -48,11 +48,18 @@ Useful views beyond `ITraderVault`: `epochTimes()`, `oldestRedemption()`, `reser
 
 ## NAV
 
-`nav = max(Clearinghouse.getHealth(sub, PNL), 0) + the same for isolated subaccounts + own free cash`.
+`nav = max(Clearinghouse.getHealth(sub, PNL), 0) + the same for isolated subaccounts + own free cash + receivable`.
 `getHealth` emits events and cannot run in a view, so `nav()` recomputes it from the engines; the fork test checks that both agree on live accounts.
-`nav()` walks every Nado product (about 100): use it through `eth_call`, not from another contract. `capacity()` calls it. A contract that needs the value cheaply can do what `settle` does: `NadoLib.readAccount` plus `depositInFlight()`.
+`nav()` walks every Nado product (about 100): use it through `eth_call`, not from another contract. `capacity()` calls it. A contract that needs the value cheaply can do what `settle` does: `NadoLib.readAccount` plus the vault's own cash (`balanceOf` less `reservedAssets()`) is `balances`, and `balances + receivable(balances)` is the value.
 
-A deposit travelling to Nado is counted in `nav()`. If Nado ever dropped a deposit silently, that money would be lost and NAV would fall by its size.
+`receivable(balances)` is what is in no balance:
+
+- **A deposit travelling to Nado.** If Nado ever dropped a deposit silently, that money would be lost and NAV would fall by its size.
+- **Nado's withdrawal fees that leavers still owe.** The vault pays 1 USDT0 when it asks Nado for money, and the oldest unpaid batch gives it back out of its payment. Counted from the start, the fee moves the price of nobody: a lone leaver gets the value of the shares less exactly 1 USDT0 per withdrawal, those who stay lose nothing, a deposit made in between neither gains nor loses, and neither the performance fee nor the drawdown stop notices it.
+
+**A loss deeper than the whole account.** `nav()` never goes below zero for a subaccount: what a vault owes Nado beyond its collateral is not subtracted from its cash. Should that ever happen, a batch settled meanwhile is paid without its part of the debt, and the next cash that `settle` sends to Nado repays the debt at the cost of those who stay. Nado liquidates an account while it still has collateral, and the vaults' leverage limits keep them far from that point, so it takes a price gap that jumps over the whole liquidation range. It is a known limit and not a protected case.
+
+A batch gives back at most a tenth of its payment. `receivable` applies the same limit at the current value of the waiting shares, so the part of a fee above it lowers the price at once, for everybody. That happens with exits below 10 USDT0, or after many dropped withdrawals. With a very large `balances` the limit does not bind and the answer is the whole amount owed. Three kinds of fees are not charged to leavers: one that the caller of `retryWithdrawal` paid, because the vault had too little cash; the withdrawal that empties a closing vault while nobody waits; and those of the guardian's and operators' calls.
 
 ## Markets
 
@@ -115,9 +122,12 @@ Every owner function that takes a price also takes the token it is meant for and
 | Withdrawals while positions are open | at most 90% of the free initial margin |
 | Remainder treated as flat | haircut up to 1 USDT0 (about 20 USDT0 of WETH, 50 of a BTC perp) |
 | Withdrawals below 10 USDT0 | wait up to a day |
-| Withdrawal fee (1 USDT0) | charged to the redeemers of that batch, at most 10% of their payout |
+| Written off when a vault closes | what is left on Nado, if it is 2 USDT0 or less, or no more than Nado's fee should that ever be higher; never above 10 USDT0. With more than that, but less than the fee, the vault waits for a lower fee |
+| Withdrawal fee (1 USDT0) | borne by the redeemers of the batch that is first in line, at most 10% of their payout; in `nav()` until they are paid, so the price does not dip |
 
 If a vault has less free cash than Nado's fee, `retryWithdrawal`, `finishSetup`, `linkEmergencySigner`, `removeEmergencySigner` and `recoverSubaccount` take the fee from their caller (approve the vault first). `settle` cannot: it succeeds without asking Nado for money, and somebody has to call `retryWithdrawal`. Keep some USDT0 on the keeper.
+
+If everybody asks to leave an open vault without positions and more than 2 but less than 10 USDT0 (or not more than Nado's fee) are left on Nado, that rest is not fetched, and the last 10 in cash are not paid out. Nothing is lost; it is paid when the trader closes the vault or when more money arrives on Nado. Apart from the trader, only the drawdown stop or a halt of Nado closes such a vault.
 
 ## Who can take money
 

@@ -285,6 +285,17 @@ export class NadoClient {
   /** Funding as it was booked, newest first. Positive: received. `maxIdx` is exclusive (tried on 2026-12-23). */
   fundingPayments = async (subaccount: Hex, productIds: number[], limit: number, maxIdx?: bigint): Promise<{ productId: number; idx: bigint; time: number; amountX18: bigint }[]> =>
     arr((await this.archiveQuery({ interest_and_funding: { subaccount, product_ids: productIds, limit, ...(maxIdx !== undefined && { max_idx: maxIdx.toString() }) } }, 5)).funding_payments, "funding_payments").map((x) => obj(x, "payment")).filter((p) => p.isolated !== true).map((p) => ({ productId: num(p.product_id, "product_id"), idx: int(p.idx, "idx"), time: Number(int(p.timestamp, "timestamp")), amountX18: int(p.amount, "amount") }));
+  /**
+   * USDT0 withdrawn from an account, newest first, as the exchange booked it: a second after the request was mined. The chain shows the same withdrawal
+   * only with one of Nado's next batches, up to 40 minutes later (28 Dec 2026).
+   */
+  withdrawals = async (subaccount: Hex, limit: number): Promise<{ timeSec: number; amountX18: bigint }[]> => {
+    const d = await this.archiveQuery({ events: { subaccounts: [subaccount], event_types: ["withdraw_collateral"], limit: { raw: limit } } }, 2 + limit / 10);
+    const at = new Map(arr(d.txs, "txs").map((x) => { const t = obj(x, "tx"); return [String(t.submission_idx), Number(int(t.timestamp, "timestamp"))] as const; }));
+    const amount = (e: Json, k: string): bigint => int(obj(obj(obj(e[k], k).spot, k).balance, k).amount, k);
+    return arr(d.events, "events").map((x) => obj(x, "event")).filter((e) => e.event_type === "withdraw_collateral" && e.product_id === 0 && at.has(String(e.submission_idx)))
+      .map((e) => ({ timeSec: at.get(String(e.submission_idx))!, amountX18: amount(e, "pre_balance") - amount(e, "post_balance") }));
+  };
   subaccount = async (subaccount: Hex): Promise<SubaccountInfo> => parseSubaccount(await this.query({ type: "subaccount_info", subaccount }));
   withdrawable = async (sender: Hex): Promise<bigint> => pos(int(obj(await this.query({ type: "max_withdrawable", product_id: 0, sender, spot_leverage: "false" }), "max_withdrawable").max_withdrawable, "max_withdrawable"));
   hasIsolated = async (subaccount: Hex): Promise<boolean> => arr(obj(await this.query({ type: "isolated_positions", subaccount }), "isolated").isolated_positions, "isolated_positions").length > 0;

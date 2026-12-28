@@ -96,7 +96,7 @@ describe("Ink mainnet fork", { skip: SKIP }, () => {
     const hash = await vault.write.settle({ account: keeper.account, gas: GAS });
     return client.waitForTransactionReceipt({ hash });
   };
-  const near = (a: bigint, b: bigint, t: bigint) => assert.ok((a > b ? a - b : b - a) <= t, `${a} != ${b} (±${t})`);
+  const near = (a: bigint, b: bigint, t: bigint, what = "") => assert.ok((a > b ? a - b : b - a) <= t, `${what} ${a} != ${b} (±${t})`);
 
   before(async () => {
     const connection = await network.create({ network: "inkFork", chainType: "op" });
@@ -251,6 +251,11 @@ describe("Ink mainnet fork", { skip: SKIP }, () => {
     await vault.write.requestRedeem([500n * X18], { account: alice.account, gas: GAS });
     r = await settle();
     console.log(`      settle gas, fee + withdrawal with an open position: ${r.gasUsed}`);
+    // Nado has its 1 USDT0, and the price of nobody has moved: the leaver will give it back
+    const [{ args: settled }]: any = parseEventLogs({ abi: vault.abi, logs: r.logs, eventName: "EpochSettled" });
+    const fair: bigint = await vault.read.sharePrice(), same = async (what: string) => near(await vault.read.sharePrice(), fair, PRICE / 50_000n, what);
+    near(fair, settled.sharePrice, 10n ** 16n, "asked for");
+    assert.equal(await vault.read.receivable([2n ** 200n]), U);
     assert.equal(await vault.read.nadoInFlight(), true);
     const bigger = (100_000n * X18 * X18) / price;
     const px: bigint = (await simulate(INK.perpEngine, "getRisk", [BTC])).price;
@@ -260,18 +265,24 @@ describe("Ink mainnet fork", { skip: SKIP }, () => {
     assert.equal(await vault.read.nadoInFlight(), false);
     assert.equal(await read(INK.usdt0, "balanceOf", [vault.address]), cash, "failure is silent: queue moved, no money");
     assert.ok((await vault.read.pendingRedeem([alice.account.address])) > 480n * X18);
+    await same("dropped");
     await exchange.writeContract({ address: INK.perpEngine, abi, functionName: "updateBalance", args: [BTC, sub, -bigger, (bigger * px) / X18], gas: GAS });
 
     await h.time.increase(3600); // retries are limited to one an hour
     await tick();
     await vault.write.retryWithdrawal({ account: keeper.account, gas: GAS });
+    assert.equal(await vault.read.receivable([2n ** 200n]), 2n * U);
+    await same("asked for again");
     await drain();
+    await same("arrived");
     assert.ok((await read(INK.usdt0, "balanceOf", [vault.address])) > cash, "money arrived");
     r = await settle();
     console.log(`      settle gas, paying a redemption: ${r.gasUsed}`);
     assert.equal(await vault.read.pendingRedeem([alice.account.address]), 0n);
     const [, owed] = await vault.read.claimable([alice.account.address]);
-    assert.ok(owed > 500n * U && owed < 600n * U, `${owed}`);
+    near(owed, 500n * fair / 10n ** 18n - 2n * U, 5n * CENT, "her shares less two fees"); // and some hours of interest
+    await same("paid");
+    assert.equal(await vault.read.receivable([2n ** 200n]), 0n);
     await vault.write.claim([alice.account.address]);
     await exchange.writeContract({ address: INK.perpEngine, abi, functionName: "updateBalance", args: [BTC, sub, -amount, (amount * px) / X18], gas: GAS });
   });

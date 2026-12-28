@@ -1,4 +1,5 @@
 import { isAddressEqual, zeroAddress, type Address } from "viem";
+import { settled } from "./deployment.js";
 
 export interface PlatformOptions {
   admin: Address;
@@ -32,6 +33,8 @@ export async function deployPlatform(viem: any, o: PlatformOptions, saved: Saved
     }
     const deployed = await viem.deployContract(name, ...args);
     save(record(deployed.address));
+    // The next question may reach a node that does not know the contract yet
+    await settled(client, async () => !!(await client.getCode({ address: deployed.address })));
     return deployed;
   };
   const library = (name: "NadoLib" | "RedemptionQueue" | "VaultProfile") =>

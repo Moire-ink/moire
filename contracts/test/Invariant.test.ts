@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import { parseEventLogs } from "viem";
-import { BTC, DAY, setup, Status, U, X18 } from "./helpers/fixture.js";
+import { after, describe, it } from "node:test";
+import { isAddressEqual, parseEventLogs } from "viem";
+import { BTC, DAY, HOUR, setup, Status, U, X18 } from "./helpers/fixture.js";
 
 /** Reproducible: rerun one case with SEEDS=<seed>. More steps with STEPS=<n>. */
 const SEEDS = (process.env.SEEDS ?? "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20").split(",").map(Number);
@@ -24,6 +24,9 @@ async function run(seed: number) {
   const pick = <T,>(list: T[]) => list[int(0, list.length - 1)];
   let rate = pick([0, 1500, 2500]); // what the model says is in force
   const { vault, sub } = await e.activeVault({ performanceFeeBps: rate, maxDrawdownBps: 7500 });
+  // What Nado takes for a withdrawal. Raised in every fourth history, above what a closing vault writes off otherwise
+  const nadoFee = seed % 8 === 7 ? 7n * U : seed % 4 === 3 ? 3n * U : U, writtenOff = nadoFee > 2n * U ? nadoFee : 2n * U;
+  await e.nado.write.setSlowModeFee([nadoFee]);
   const plat = await e.viem.deployContract("MockToken", ["PLAT", 18]);
   await plat.write.mint([e.trader.account.address, 10n ** 30n]);
   await plat.write.approve([e.levels.address, 10n ** 30n], e.trader);
@@ -39,6 +42,7 @@ async function run(seed: number) {
   const START = 10_000_000n * U;
   let pnl = 0n; // 18 decimals, every profit and loss we inject
   let donated = 0n;
+  const uncollected = new Map<bigint, bigint>(); // Nado's withdrawal fees each epoch's leavers have not covered yet
   const succeeded: Record<string, number> = {};
   const history: string[] = [];
 
@@ -84,6 +88,86 @@ async function run(seed: number) {
     }
     if (rate > 2500) broken(`rate ${rate}`);
   }
+  /**
+   * What the vault is worth, worked out without asking it: equity on Nado, own cash, a deposit on its way, and what the leavers at the head
+   * of the line will give back of Nado's fees, at most a tenth of what their shares are worth. `uncovered` is the part above that tenth.
+   */
+  async function worth() {
+    const [btc, quote, btcQuote, [, , price], held, reserved, supply, [epoch, unpaid], [, upTo, count], status, sharePrice] = await Promise.all([
+      e.nado.read.amounts([BTC, sub]), e.nado.read.amounts([0, sub]), e.nado.read.vQuotes([BTC, sub]), e.nado.read.markets([BTC]), e.usdt.read.balanceOf([vault.address]),
+      vault.read.reservedAssets(), vault.read.totalSupply(), vault.read.oldestRedemption(), e.nado.read.getSlowModeTx([0n]), vault.read.status(), vault.read.sharePrice(),
+    ]);
+    const cash = BigInt(held) - BigInt(reserved), onNado = BigInt(quote) + BigInt(btcQuote) + (BigInt(btc) * BigInt(price)) / X18, equity = onNado > 0n ? onNado / 10n ** 12n : 0n;
+    if (status === Status.Closed) return { nav: cash, equity, balances: cash, supply, sharePrice, status, raw: 0n, unpaid: 0n, uncovered: 0n, waiting: false, debt: 0n };
+    let travelling = 0n;
+    for (let i = upTo; i < count; i++) {
+      const [item] = await e.nado.read.getSlowModeTx([i]);
+      if (item.tx.startsWith("0x01")) travelling += BigInt(`0x${item.tx.slice(-64)}`);
+    }
+    const raw = unpaid > 0n ? uncollected.get(epoch) ?? 0n : 0n, balances = equity + cash, back = givenBack(raw, unpaid, balances, supply);
+    return { nav: balances + travelling + back, equity, balances, supply, sharePrice, status, raw, unpaid, uncovered: raw - back, waiting: unpaid > 0n, debt: onNado < 0n ? -onNado / 10n ** 12n : 0n };
+  }
+  /** What the owners of `unpaid` waiting shares give back of `raw` fees: at most a tenth of what the shares are worth. */
+  function givenBack(raw: bigint, unpaid: bigint, balances: bigint, supply: bigint) {
+    const tenth = (unpaid * (balances + 1n)) / (supply + 10n ** 12n) / 10n;
+    return raw < tenth ? raw : tenth;
+  }
+  /** USDT0 that `shares` lose when the price goes from `a` to `b`. */
+  const lost = (a: bigint, b: bigint, shares: bigint) => ((a - b) * (shares + 10n ** 12n)) / 10n ** 36n;
+  let last: Awaited<ReturnType<typeof worth>>;
+  /**
+   * After every step: only the market and a performance fee make a share cheaper. Nado's withdrawal fee does so by the part that its leavers
+   * do not cover, which is what goes above a tenth of their payment, or all of it when a closing vault is emptied with nobody waiting.
+   * A fee paid by whoever called `retryWithdrawal` costs neither the leavers nor those who stay anything.
+   * That tenth is counted in the price before a performance fee is taken, and the new shares make the waiting ones cheaper: the tenth shrinks
+   * with them. By how much follows from the number of new shares, and it can never be more than Nado's fees themselves.
+   * KNOWN, and not about fees: a debt on Nado (a loss beyond the collateral there) counts as zero in `nav()`, until a settlement sends money to
+   * Nado and the debt takes its part. Those who left in between were paid without it. `debtRepaid` counts how often that happens.
+   */
+  async function follow(step: string, fromBlock: bigint) {
+    const logs: any[] = parseEventLogs({ abi: [...vault.abi, ...e.redemptionQueue.abi] as any, logs: await e.client.getLogs({ address: vault.address, fromBlock }) });
+    const [head, unpaid]: [bigint, bigint] = await vault.read.oldestRedemption();
+    let settled = 0n, asked = 0n, fromCaller = false, from = last.sharePrice, shrunk = 0n;
+    for (const { eventName, args, transactionHash } of logs) {
+      if (eventName === "EpochSettled") {
+        settled = args.sharePrice;
+        const fee = (args.feeShares * settled) / 10n ** 36n;
+        // A vault that closes writes off what is too little to withdraw
+        const dust = (await vault.read.status()) === Status.Closed && last.equity <= writtenOff ? last.equity : 0n;
+        const { raw, unpaid: waiting, balances, supply } = last;
+        const counted = givenBack(raw, waiting, balances - dust, supply);
+        shrunk = counted - givenBack(raw, waiting, balances - dust, supply + args.feeShares);
+        const loss = lost(from, settled, last.supply);
+        if (loss > fee + dust + givenBack(raw, waiting, balances, supply) - counted + 5n) broken(`${step} settled at ${settled} after ${from}: ${loss} less, with a performance fee of ${fee}`);
+        from = settled;
+      } else if (eventName === "WithdrawalSubmitted") {
+        asked++;
+        const { logs: all } = await e.client.getTransactionReceipt({ hash: transactionHash });
+        fromCaller = parseEventLogs({ abi: e.usdt.abi, logs: all, eventName: "Transfer" }).some((l: any) => isAddressEqual(l.address, e.usdt.address) && isAddressEqual(l.args.to, vault.address));
+        if (unpaid > 0n && !fromCaller) uncollected.set(head, (uncollected.get(head) ?? 0n) + nadoFee);
+        if (unpaid > 0n && args.epoch !== head) broken(`epoch ${args.epoch} was charged, but ${head} is first in line`);
+      } else if (eventName === "RedemptionPaid" && settled > 0n) {
+        const whole = (args.shares * settled) / 10n ** 36n, owed = uncollected.get(args.epoch) ?? 0n, tenth = (args.assets + args.fees) / 10n;
+        if (whole - args.assets - args.fees > 1n || args.assets + args.fees - whole > 1n) broken(`leavers got ${args.assets} and paid ${args.fees} out of ${whole}`);
+        if (args.fees !== (owed < tenth ? owed : tenth)) broken(`leavers paid ${args.fees} of ${owed}, a tenth is ${tenth}`);
+        uncollected.set(args.epoch, owed - args.fees);
+      }
+    }
+    if (asked > 1n) broken(`${asked} withdrawals in one step`);
+    const next = await worth(), nav = await vault.read.nav();
+    if (nav - next.nav > 2n || next.nav - nav > 2n) broken(`${step}: nav() is ${nav}, not ${next.nav}`);
+    // The tenth shrinks with the vault, so past it one fee can take up to 1.1
+    const most = nadoFee + nadoFee / 10n, allowed = asked === 0n || fromCaller ? 0n : !next.waiting ? nadoFee : next.uncovered < most ? next.uncovered : most;
+    if (asked) did(fromCaller ? "feeFromCaller" : !next.waiting ? "feeWithoutLeavers" : allowed ? "feeAboveTheCap" : "feeCovered");
+    const loss = lost(from, next.sharePrice, next.supply);
+    if (shrunk) did("tenthShrunk");
+    const repaid = step !== "price" && last.debt > next.debt ? last.debt - next.debt : 0n;
+    if (repaid) did("debtRepaid");
+    if (step !== "price" && loss > allowed + shrunk + repaid + 5n)
+      broken(`${step} cost those who stay ${loss}; a withdrawal fee explains ${allowed}, a performance fee ${shrunk} more, a debt on Nado ${repaid}`);
+    last = next;
+  }
+  const did = (what: string) => { succeeded[what] = (succeeded[what] ?? 0) + 1; };
   /** Reverts are swallowed below; a broken rule about fees must not be. */
   let violation: string | undefined;
   function broken(what: string) { violation ??= what; }
@@ -96,6 +180,14 @@ async function run(seed: number) {
       const balance = await vault.read.balanceOf([A(w)]);
       if (balance === 0n) throw new Error("skip");
       return exits(w, () => vault.write.requestRedeem([r() < 0.3 ? balance : (balance * BigInt(int(1, 999))) / 1000n + 1n], w));
+    },
+    /** A few USDT0: a tenth of that does not cover a withdrawal fee. */
+    redeemLittle: async () => {
+      const w = pick(users);
+      const [balance, price] = await Promise.all([vault.read.balanceOf([A(w)]), vault.read.sharePrice()]);
+      const shares = (BigInt(int(3_000_000, 11_000_000)) * 10n ** 36n) / BigInt(price);
+      if (balance < shares) throw new Error("skip");
+      return exits(w, () => vault.write.requestRedeem([shares], w));
     },
     cancelRedeem: async () => {
       const w = pick(users);
@@ -212,8 +304,10 @@ async function run(seed: number) {
 
   const names = Object.keys(actions);
   const weighted = [...names, "settle", "settle", "settle", "processMore", "processMore", "failWithdrawal", "failWithdrawal", "deposit", "deposit", "redeem", "redeem"];
+  const nextBlock = async () => (await e.client.getBlockNumber({ cacheTime: 0 })) + 1n;
+  last = await worth();
   for (let i = 0; i < STEPS; i++) {
-    const name = pick(weighted);
+    const name = pick(weighted), block = await nextBlock();
     try {
       await actions[name]();
       succeeded[name] = (succeeded[name] ?? 0) + 1;
@@ -224,6 +318,7 @@ async function run(seed: number) {
         throw new Error(`seed ${seed} #${i} ${name}: ${x.message}\n${history.slice(-12).join("\n")}`);
       history.push(`#${i} ${name} reverted`);
     }
+    await follow(name, block);
     await check(`step ${i} ${name}`);
   }
 
@@ -231,11 +326,25 @@ async function run(seed: number) {
   const position = await e.nado.read.amounts([BTC, sub]);
   const [, , price] = await e.nado.read.markets([BTC]);
   pnl += -((BigInt(position) * price) / X18) + (BigInt(position) * price) / X18;
+  let block = await nextBlock();
   await e.nado.write.trade([sub, BTC, -position, price]);
   await e.nado.write.processAll();
   if ((await vault.read.status()) === Status.Active) await vault.write.closeVault(e.trader);
-  for (let i = 0; i < 12 && (await vault.read.status()) !== Status.Closed; i++) await e.settle(vault);
-  assert.equal(await vault.read.status(), Status.Closed, `seed ${seed} did not close`);
+  for (let i = 0; i < 12 && (await vault.read.status()) !== Status.Closed; i++) {
+    await follow("winding down", block);
+    block = await nextBlock();
+    await e.settle(vault);
+    if ((await vault.read.status()) === Status.Closed || (await e.usdt.read.balanceOf([vault.address])) - (await vault.read.reservedAssets()) >= nadoFee) continue;
+    // The vault cannot pay Nado's fee, and `settle` does not take it from anybody: the keeper pays it with a retry
+    await follow("winding down", block);
+    block = await nextBlock();
+    await e.networkHelpers.time.increase(HOUR);
+    await e.nado.write.tick();
+    try { await actions.retry(); } catch (x: any) { if (!/NothingToWithdraw/.test(x.message)) throw x; }
+    await e.nado.write.processAll();
+  }
+  await follow("closed", block);
+  assert.equal(await vault.read.status(), Status.Closed, `seed ${seed} did not close: ${violation}`);
   // Virtual shares own a sliver. It matters only if the vault was once nearly empty and then got a
   // donation: that money had no owner, and stays behind.
   const supplyAtEnd = await vault.read.totalSupply();
@@ -258,25 +367,25 @@ async function run(seed: number) {
   const lifted = out + left + nadoLeft / 10n ** 12n;
   donated += 1000n * U - (await e.usdt.read.balanceOf([A(e.keeper)]));
   const withdrawals = await e.client.getContractEvents({ address: vault.address, abi: vault.abi, eventName: "WithdrawalSubmitted", fromBlock: 0n });
-  const fees = BigInt(withdrawals.length + 2) * U; // plus linking and unlinking the setup key
+  const fees = BigInt(withdrawals.length) * nadoFee + 2n * U; // plus linking and unlinking the setup key
   const error = lifted + fees - (pnl / 10n ** 12n + donated);
   assert.ok(error <= 10n && error >= -10n, `money appeared or vanished: ${error}, seed ${seed}`);
   assert.ok(left <= unowned + 2000n, `stuck in the vault: ${left}, seed ${seed}`);
-  assert.ok(nadoLeft <= 2n * X18, `stuck on Nado: ${nadoLeft}, seed ${seed}`);
+  assert.ok(nadoLeft <= writtenOff * 10n ** 12n, `stuck on Nado: ${nadoLeft}, seed ${seed}`);
   return { succeeded };
 }
 
 describe(`random histories (${STEPS} steps each)`, () => {
   const totals: Record<string, number> = {};
   for (const seed of SEEDS)
-    it(`seed ${seed}: solvent at every step, shares add up, money is conserved to the end`, async () => {
+    it(`seed ${seed}: solvent at every step, shares add up, no withdrawal fee reaches those who stay, money is conserved to the end`, async () => {
       const { succeeded } = await run(seed);
       for (const [k, v] of Object.entries(succeeded)) totals[k] = (totals[k] ?? 0) + v;
     });
+  after(() => { if (process.env.TOTALS) console.log(JSON.stringify(totals)); });
   it("exercised every action", { skip: SEEDS.length < 5 }, () => {
-    if (process.env.TOTALS) console.log(JSON.stringify(totals));
-    for (const name of ["deposit", "cancelDeposit", "redeem", "cancelRedeem", "claim", "transfer", "donate", "price", "trade", "settle", "publicSettle", "failWithdrawal", "retry", "autoExit",
-      "scheduleRaise", "cancelRaise", "lowerFee", "charged", "raised", "raisedPastLaterExits"])
+    for (const name of ["deposit", "cancelDeposit", "redeem", "redeemLittle", "cancelRedeem", "claim", "transfer", "donate", "price", "trade", "settle", "publicSettle", "failWithdrawal", "retry", "autoExit",
+      "scheduleRaise", "cancelRaise", "lowerFee", "charged", "raised", "raisedPastLaterExits", "feeCovered", "feeAboveTheCap", "feeWithoutLeavers", "tenthShrunk"])
       assert.ok((totals[name] ?? 0) > 0, `${name} never succeeded: ${JSON.stringify(totals)}`);
   });
 });

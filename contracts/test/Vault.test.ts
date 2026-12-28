@@ -15,6 +15,8 @@ const claimAll = async (vault: any, w: any) => {
   return (await e.usdt.read.balanceOf([addr(w)])) - before;
 };
 const FAR = 2n ** 200n;
+/** `receivable(RAW)` is what the redeemers at the head of the line owe before the cap of a tenth of their payment. */
+const RAW = 2n ** 200n;
 
 beforeEach(async () => { e = await setup(); });
 
@@ -566,14 +568,558 @@ describe("withdrawals that fail, lag or repeat", () => {
     assert.equal(before - (await e.usdt.read.balanceOf([addr(e.alice)])), U);
     await e.nado.write.processAll();
     await e.settle(vault);
-    assert.ok((await claimAll(vault, e.alice)) > 985n * U); // she pays for the 12 attempts
+    // Her shares carry the attempts the vault paid for, not the one she paid herself
+    const attempts = BigInt((await e.client.getContractEvents({ address: vault.address, abi: vault.abi, eventName: "WithdrawalSubmitted", fromBlock: 0n })).length);
+    near(await claimAll(vault, e.alice), 1000n * U - (attempts - 1n) * U, 5n);
+  });
+});
+
+describe("the withdrawal fee: 1 USDT0 per withdrawal, borne by those who leave and by nobody else", () => {
+  let vault: any, sub: any;
+  beforeEach(async () => {
+    ({ vault, sub } = await e.activeVault({ performanceFeeBps: 0 }));
+    await e.deposit(vault, e.alice, 1000n * U);
+    await e.deposit(vault, e.bob, 1000n * U);
+  });
+  const events = async (name: string, abi = vault.abi) => (await e.client.getContractEvents({ address: vault.address, abi, eventName: name, fromBlock: 0n })) as any[];
+  const withdrawals = async () => BigInt((await events("WithdrawalSubmitted")).length);
+  /** Asserts that the price is still `price`, but for the rounding of a few units of assets. */
+  const still = async (price: bigint, when: string) => near(await vault.read.sharePrice(), price, 5n * 10n ** 15n, when);
+  const worth = async (w: any) => (BigInt(await vault.read.balanceOf([addr(w)])) * (await vault.read.sharePrice())) / 10n ** 36n;
+  /** Nado drops what waits in its queue. */
+  const drop = async () => { await e.nado.write.setFailNext([true]); await e.nado.write.processAll(); };
+  const retry = async (by = e.keeper) => { await e.networkHelpers.time.increase(HOUR); await e.nado.write.tick(); await vault.write.retryWithdrawal(as(by)); };
+
+  it("a lone leaver loses exactly that, however large or small their part of the vault is", async () => {
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await vault.write.requestRedeem([1000n * X18], as(e.bob));
+    await e.settle(vault); await e.settle(vault);
+    await vault.write.claim([addr(e.alice)]);
+    await pnl(sub, 234n); // a price that is not round
+    for (const assets of [13n, 40n, 1000n, 18_000n]) { // 1% to 94% of the vault
+      const shares = await e.deposit(vault, e.alice, assets * U);
+      const price = await vault.read.sharePrice();
+      near(await worth(e.alice), assets * U, 2n);
+      const before = await withdrawals();
+      await vault.write.requestRedeem([shares], as(e.alice));
+      await e.settle(vault); await e.settle(vault);
+      assert.equal(await vault.read.pendingRedeem([addr(e.alice)]), 0n);
+      assert.equal((await withdrawals()) - before, 1n);
+      near(await claimAll(vault, e.alice), (assets - 1n) * U, 3n, `${assets}`);
+      await still(price, `${assets}`);
+    }
   });
 
-  it("the redeemer, not the others, bears the withdrawal fee", async () => {
-    const before = await vault.read.sharePrice();
+  it("the price of those who stay does not move through request, withdrawal and payment", async () => {
+    const price = await vault.read.sharePrice();
     await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await still(price, "requested");
+    await e.settle(vault, { process: false });
+    assert.equal(await vault.read.receivable([RAW]), U);
+    assert.equal(await vault.read.receivable([await vault.read.nav()]), U);
+    await still(price, "asked for");
+    await e.nado.write.processAll();
+    await still(price, "arrived");
+    const nav = await vault.read.nav();
+    const r = await e.settle(vault);
+    const [log] = parseEventLogs({ abi: vault.abi, logs: r.logs, eventName: "EpochSettled" }) as any;
+    assert.deepEqual([log.args.nav, log.args.sharePrice], [nav, price]); // the settlement counts like the view
+    assert.equal(await vault.read.receivable([RAW]), 0n);
+    await still(price, "paid");
+    near(await claimAll(vault, e.alice), 999n * U, 2n);
+    await still(price, "collected");
+    near(await vault.read.nav(), 2003n * U, 2n);
+  });
+
+  it("two leavers of one batch share one fee in proportion to their shares", async () => {
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await vault.write.requestRedeem([500n * X18], as(e.bob));
     await e.settle(vault); await e.settle(vault);
-    assert.ok((await vault.read.sharePrice()) >= before - PRICE / 100_000n);
+    assert.equal(await withdrawals(), 1n);
+    near(await claimAll(vault, e.alice), 1000n * U - (U * 2n) / 3n, 2n);
+    near(await claimAll(vault, e.bob), 500n * U - U / 3n, 2n);
+    await still(PRICE, "paid");
+  });
+
+  it("a tiny exit gives back a tenth of its payment; only the rest is shared by everybody", async () => {
+    await vault.write.requestRedeem([6n * X18], as(e.alice));
+    await e.settle(vault); // 2 from the vault's cash; 4 are not worth a withdrawal for a day
+    assert.equal(await withdrawals(), 0n);
+    assert.equal(await vault.read.nav(), 3001n * U);
+    await e.networkHelpers.time.increase(DAY);
+    await e.settle(vault);
+    assert.equal(await withdrawals(), 1n);
+    const tenth = (4n * 3000n * U) / 3001n / 10n;
+    assert.equal(await vault.read.receivable([RAW]), U);
+    assert.equal(await vault.read.receivable([3000n * U]), tenth);
+    near(await vault.read.nav(), 3000n * U + tenth, 1n);
+    const price: bigint = await vault.read.sharePrice();
+    await e.settle(vault);
+    const paid = (await events("RedemptionPaid", e.redemptionQueue.abi)).at(-1).args;
+    near(paid.assets + paid.fees, (4n * price) / 10n ** 18n, 1n);
+    assert.equal(paid.fees, (paid.assets + paid.fees) / 10n);
+    near(await claimAll(vault, e.alice), 2n * U + paid.assets, 1n);
+    assert.equal(await vault.read.receivable([RAW]), 0n); // what she did not cover is over, not passed on to the next leaver
+    // her tenth is of a payment that includes it, so those who stay get a hair more than was counted: 4 * 0.4 / 3001 / 10
+    const after: bigint = await vault.read.sharePrice();
+    assert.ok(after >= price && ((after - price) * 2997n) / 10n ** 18n <= 60n, `${after - price}`);
+  });
+
+  it("several withdrawals for one batch cost one fee each, whatever part is paid when", async () => {
+    await e.nado.write.trade([sub, BTC, (24n * X18) / 100n, 50_000n * X18]); // 12,000 on 3,000, at most 5x
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    for (const close of [0n, 3n, 21n, 0n, 0n]) {
+      if (close) await e.nado.write.trade([sub, BTC, (-close * X18) / 100n, 50_000n * X18]);
+      await e.settle(vault, { process: false });
+      await still(PRICE, `asked for, ${close}`);
+      await e.nado.write.processAll();
+      await still(PRICE, `arrived, ${close}`);
+    }
+    const n = await withdrawals();
+    assert.ok(n >= 3n, `${n}`);
+    assert.ok((await events("RedemptionPaid", e.redemptionQueue.abi)).length >= 4);
+    assert.equal(await vault.read.pendingRedeem([addr(e.alice)]), 0n);
+    near(await claimAll(vault, e.alice), (1000n - n) * U, 6n);
+    near(await vault.read.nav(), 2003n * U, 6n);
+  });
+
+  it("a withdrawal that Nado drops costs another fee, and still only those who leave", async () => {
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await e.settle(vault, { process: false });
+    for (let i = 2n; i <= 4n; i++) {
+      await drop();
+      await still(PRICE, `dropped, ${i}`);
+      if (i === 3n) { // settling in between counts the same and asks again by itself
+        const nav = await vault.read.nav();
+        const [log] = parseEventLogs({ abi: vault.abi, logs: (await e.settle(vault, { process: false })).logs, eventName: "EpochSettled" }) as any;
+        assert.equal(log.args.nav, nav);
+      } else await retry();
+      assert.equal(await vault.read.receivable([RAW]), i * U);
+      await still(PRICE, `asked again, ${i}`);
+    }
+    await e.nado.write.processAll();
+    await e.settle(vault);
+    near(await claimAll(vault, e.alice), 996n * U, 4n);
+    await still(PRICE, "paid");
+    near(await vault.read.nav(), 2003n * U, 4n);
+  });
+
+  it("whoever enters while a fee is outstanding neither gains nor loses", async () => {
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await vault.write.requestDeposit([700n * U], as(e.carol));
+    await e.settle(vault, { process: false }); // carol pays most of alice; the rest is asked for
+    await vault.write.claim([addr(e.carol)]);
+    const each = async (when: string) => {
+      near(await worth(e.carol), 700n * U, 3n, `carol, ${when}`);
+      near(await worth(e.bob), 1000n * U, 3n, `bob, ${when}`);
+      near(await worth(e.trader), 1003n * U, 3n, `trader, ${when}`);
+    };
+    assert.equal(await vault.read.receivable([RAW]), U);
+    await each("asked for");
+    await drop();
+    await vault.write.requestDeposit([50n * U], as(e.mallory)); // enters with the fee outstanding
+    await e.settle(vault, { process: false });
+    await vault.write.claim([addr(e.mallory)]);
+    near(await worth(e.mallory), 50n * U, 3n);
+    assert.equal(await vault.read.receivable([RAW]), U); // the first is back out of a part payment, the second is new
+    await each("asked again");
+    await e.nado.write.processAll();
+    await e.settle(vault);
+    assert.equal(await vault.read.pendingRedeem([addr(e.alice)]), 0n);
+    await each("paid");
+    near(await worth(e.mallory), 50n * U, 3n);
+    near(await claimAll(vault, e.alice), 998n * U, 4n);
+  });
+
+  it("neither the performance fee nor the high-water mark notices it", async () => {
+    const one = await e.activeVault({ performanceFeeBps: 2000 }, { tradingKey: addr(e.relay), setupKey: addr(e.mallory), setupWallet: e.mallory });
+    ({ vault, sub } = one);
+    await e.deposit(vault, e.alice, 1000n * U);
+    await pnl(sub, 300n);
+    await e.settle(vault);
+    const mark = await vault.read.highWaterMark(), supply = await vault.read.totalSupply();
+    assert.equal(await vault.read.sharePrice(), mark);
+    const charged = async (r: any) => {
+      const [{ args }] = parseEventLogs({ abi: vault.abi, logs: r.logs, eventName: "EpochSettled" }) as any;
+      return (BigInt(args.feeShares) * args.sharePrice) / 10n ** 36n;
+    };
+    await vault.write.requestRedeem([500n * X18], as(e.alice));
+    assert.equal(await charged(await e.settle(vault, { process: false })), 0n);
+    await drop();
+    assert.equal(await charged(await e.settle(vault)), 0n); // with the fee outstanding
+    assert.equal(await charged(await e.settle(vault)), 0n); // in the settlement that gets it back
+    assert.equal(await charged(await e.settle(vault)), 0n);
+    assert.equal(await vault.read.pendingRedeem([addr(e.alice)]), 0n);
+    assert.equal(await vault.read.totalSupply(), supply - 500n * X18);
+    near(await vault.read.highWaterMark(), mark, 5n * 10n ** 15n);
+
+    // a profit of 200 that arrives while a fee is outstanding is charged once, and as 200
+    await vault.write.requestRedeem([400n * X18], as(e.alice));
+    await e.settle(vault, { process: false });
+    await drop();
+    assert.equal(await vault.read.receivable([RAW]), U);
+    await pnl(sub, 200n);
+    near(await charged(await e.settle(vault)), 40n * U, 3n);
+    const price = await vault.read.sharePrice();
+    assert.equal(await charged(await e.settle(vault)), 0n);
+    assert.equal(await charged(await e.settle(vault)), 0n);
+    assert.equal(await vault.read.pendingRedeem([addr(e.alice)]), 0n);
+    await still(price, "paid");
+    near(await vault.read.highWaterMark(), price, 5n * 10n ** 15n);
+  });
+
+  it("a performance fee shrinks the tenth that a tiny exit gives back: by less than a quarter of it, however large the vault", async () => {
+    const wallets = [[e.relay, e.mallory], [e.keeper, e.guardian]];
+    const losses: bigint[] = [];
+    for (const [i, size] of [1000n, 6000n].entries()) {
+      ({ vault, sub } = await e.activeVault({ performanceFeeBps: 2500 }, { tradingKey: addr(wallets[i][0]), setupKey: addr(wallets[i][1]), setupWallet: wallets[i][1] }));
+      await e.deposit(vault, e.alice, size * U);
+      await vault.write.requestRedeem([5n * X18], as(e.alice));
+      await e.settle(vault); // 2 are paid, 3 wait
+      await e.networkHelpers.time.increase(DAY);
+      await retry();
+      await e.nado.write.processAll();
+      await pnl(sub, (size + 1003n) / 5n);
+      const [nav, supply]: bigint[] = [await vault.read.nav(), await vault.read.totalSupply()];
+      const counted: bigint = await vault.read.receivable([nav]);
+      assert.ok(counted > (35n * U) / 100n && counted < (37n * U) / 100n, `a tenth of 3 shares at 1.2: ${counted}`);
+      const r = await e.settle(vault, { process: false });
+      const [{ args: settled }] = parseEventLogs({ abi: vault.abi, logs: r.logs, eventName: "EpochSettled" }) as any;
+      const [{ args: paid }] = parseEventLogs({ abi: e.redemptionQueue.abi, logs: r.logs, eventName: "RedemptionPaid" }) as any;
+      const after: bigint = await vault.read.sharePrice();
+      const loss = ((settled.sharePrice - after) * ((await vault.read.totalSupply()) + 10n ** 12n)) / 10n ** 36n; // of all who stay, together
+      near(loss, counted - paid.fees, 100n, "what was counted and not given back");
+      near(loss, (counted * settled.feeShares) / (supply + settled.feeShares), 400n, "the part of the new shares");
+      assert.ok(loss > 0n && loss * 4n < counted, `${loss} of ${counted}`);
+      losses.push(loss);
+    }
+    near(losses[0], losses[1], 400n, "the size of the vault does not matter");
+  });
+
+  it("does not set off the drawdown stop or somebody's stop-loss", async () => {
+    const one = await e.activeVault({ performanceFeeBps: 0, maxDrawdownBps: 3000 }, { tradingKey: addr(e.relay), setupKey: addr(e.mallory), setupWallet: e.mallory });
+    ({ vault, sub } = one);
+    await e.deposit(vault, e.alice, 1000n * U);
+    await e.nado.write.addPnl([sub, (-6005n * X18) / 10n]); // 1402.5 of 2003: 0.7002, the stop is at 0.7
+    const price = await vault.read.sharePrice();
+    await vault.write.setAutoExit([(price * 9998n) / 10_000n, 0n], as(e.trader));
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await e.settle(vault, { process: false });
+    await drop();
+    const [nav, supply]: bigint[] = [await vault.read.nav(), await vault.read.totalSupply()];
+    assert.ok(((nav - U) * 10n ** 13n) / supply < 7n, "without the fee it is owed, the vault would be at its stop");
+    for (const paid of [false, true]) {
+      await reverts(vault.write.triggerDrawdownStop(as(e.mallory)), "NotTriggered");
+      await reverts(vault.write.triggerAutoExit([addr(e.trader)], as(e.mallory)), "NotTriggered");
+      await e.settle(vault);
+      if (!paid) await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Active);
+    }
+    assert.equal(await vault.read.pendingRedeem([addr(e.alice)]), 0n);
+    await still(price, "paid");
+    await pnl(sub, -1n); // a real loss of that size does
+    await vault.write.triggerDrawdownStop(as(e.mallory));
+    assert.equal(await vault.read.status(), Status.Closing);
+  });
+
+  it("a retry whose fee the caller pays is charged to nobody", async () => {
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await e.settle(vault, { process: false });
+    const cash = async (): Promise<bigint> => (await e.usdt.read.balanceOf([vault.address])) - (await vault.read.reservedAssets());
+    while ((await cash()) >= U) { await drop(); await retry(); }
+    const byVault = (await withdrawals()) * U;
+    assert.equal(await vault.read.receivable([RAW]), byVault);
+    await drop();
+    const [mallory, nav]: bigint[] = [await e.usdt.read.balanceOf([addr(e.mallory)]), await vault.read.nav()];
+    for (let i = 0; i < 5; i++) { await retry(e.mallory); if (i < 4) await drop(); }
+    assert.equal(mallory - (await e.usdt.read.balanceOf([addr(e.mallory)])), 5n * U);
+    assert.equal(await vault.read.nav(), nav, "went through the vault to Nado");
+    assert.equal(await vault.read.receivable([RAW]), byVault);
+    await e.nado.write.processAll();
+    await e.settle(vault);
+    near(await claimAll(vault, e.alice), 1000n * U - byVault, 5n);
+    const paid = await events("RedemptionPaid", e.redemptionQueue.abi);
+    assert.equal(paid.reduce((sum: bigint, l: any) => sum + l.args.fees, 0n), byVault);
+    await still(PRICE, "paid");
+  });
+
+  it("with too little in the vault for the fee, settling still works and takes nothing from the keeper", async () => {
+    await e.usdt.write.mint([addr(e.keeper), 100n * U]);
+    await e.usdt.write.approve([vault.address, 100n * U], as(e.keeper));
+    await vault.write.requestRedeem([1000n * X18], as(e.alice));
+    await e.settle(vault, { process: false });
+    for (let i = 0; i < 9; i++) { await drop(); await retry(); } // the vault pays all it has
+    await drop();
+    const asked = await withdrawals();
+    await e.settle(vault);
+    assert.equal(await withdrawals(), asked);
+    assert.equal(await e.usdt.read.balanceOf([addr(e.keeper)]), 100n * U);
+    await retry();
+    assert.equal(await e.usdt.read.balanceOf([addr(e.keeper)]), 99n * U);
+  });
+
+  describe("a vault that closes after Nado raised the fee", () => {
+    /** All but 12 USDT0 of cash and `left` on Nado is lost, the fee is `fee`, and `who` leaves. */
+    const wreck = async (fee: bigint, left: bigint, who = [e.trader, e.alice, e.bob]) => {
+      await vault.write.closeVault(as(e.trader));
+      await e.nado.write.setSlowModeFee([fee * U]);
+      await e.nado.write.addPnl([sub, left * X18 - (await e.nado.read.amounts([0, sub]))]);
+      for (const w of who) await vault.write.requestRedeem([await vault.read.balanceOf([addr(w)])], as(w));
+    };
+    const sum = async () => (await claimAll(vault, e.trader)) + (await claimAll(vault, e.alice)) + (await claimAll(vault, e.bob));
+
+    for (const [fee, left] of [[5n, 4n], [5n, 5n], [10n, 10n], [1000n, 10n]])
+      it(`to ${fee}: ${left} on Nado is not worth it, the vault closes and pays all it holds`, async () => {
+        await wreck(fee, left);
+        await e.settle(vault);
+        assert.equal(await vault.read.status(), Status.Closed);
+        near(await sum(), 12n * U, 5n);
+        assert.equal(await vault.read.totalSupply(), 0n);
+      });
+
+    it("to 5: 6 on Nado is still worth it", async () => {
+      await wreck(5n, 6n);
+      await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Closing);
+      await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Closed);
+      const got = await sum();
+      assert.ok(got > 128n * U / 10n && got <= 13n * U, `${got}`); // 12 + 6 - 5, less a hundredth of the last payment
+    });
+
+    it("never writes off more than 10: with more on Nado it waits until the fee comes down", async () => {
+      await wreck(20n, 11n);
+      for (let i = 0; i < 3; i++) await e.settle(vault);
+      await e.networkHelpers.time.increase(HOUR); await e.nado.write.tick();
+      await reverts(vault.write.retryWithdrawal(as(e.mallory)), "NothingToWithdraw");
+      assert.equal(await vault.read.status(), Status.Closing);
+      near(await vault.read.nav(), 21n * U, 2n, "2 were paid, nothing is lost");
+      await e.nado.write.setSlowModeFee([U]);
+      await e.settle(vault); await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Closed);
+      near(await sum(), 22n * U, 5n);
+    });
+
+    /** An open vault of the trader and Alice (10 shares) with 7 on Nado, which is what Nado's fee is now. Returns its cash. */
+    const small = async (): Promise<bigint> => {
+      const one = await e.activeVault({ performanceFeeBps: 0, seedAssets: 100n * U, maxDrawdownBps: 7500 }, { tradingKey: addr(e.relay), setupKey: addr(e.mallory), setupWallet: e.mallory });
+      ({ vault, sub } = one);
+      await e.deposit(vault, e.alice, 10n * U);
+      await vault.write.requestRedeem([80n * X18], as(e.trader));
+      await e.settle(vault); await e.settle(vault);
+      await vault.write.claim([addr(e.trader)]);
+      await e.nado.write.setSlowModeFee([7n * U]);
+      await e.nado.write.addPnl([sub, 7n * X18 - (await e.nado.read.amounts([0, sub]))]);
+      return (await e.usdt.read.balanceOf([vault.address])) - (await vault.read.reservedAssets());
+    };
+
+    it("a small vault that is still open does not pay the first leaver at the cost of the others", async () => {
+      const cash = await small();
+      const [mine, all]: bigint[] = [await vault.read.balanceOf([addr(e.trader)]), await vault.read.totalSupply()];
+      await vault.write.requestRedeem([mine], as(e.trader));
+      await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Active);
+      const first = await claimAll(vault, e.trader);
+      near(first, cash - 10n * U, 2n, "the last 10 stay until it closes");
+      await vault.write.closeVault(as(e.trader));
+      await vault.write.requestRedeem([10n * X18], as(e.alice));
+      await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Closed);
+      const [trader, alice] = [first + (await claimAll(vault, e.trader)), await claimAll(vault, e.alice)];
+      near(trader + alice, cash, 5n, "all of the cash");
+      // Only the first payment, of cash - 10, was made at a price that still counted the 7. The last 10 are shared by all shares left:
+      // Alice gets 4.1 of them. Had the trader been paid from all of the cash, she would have got nothing.
+      const burned = ((cash - 10n * U) * all) / (cash + 7n * U);
+      near(alice, (10n * U * 10n * X18) / (all - burned), 5n, "alice");
+      assert.ok(alice > 4n * U, `${alice}`);
+    });
+
+    describe("still open, everybody has asked to leave, 7 are left on Nado and the fee is 7", () => {
+      let cash: bigint, mine: bigint, all: bigint;
+      beforeEach(async () => {
+        cash = await small();
+        [mine, all] = [await vault.read.balanceOf([addr(e.trader)]), await vault.read.totalSupply()];
+        await vault.write.requestRedeem([mine], as(e.trader));
+        await vault.write.requestRedeem([10n * X18], as(e.alice));
+        await e.settle(vault);
+      });
+      /** Both together have received `total` so far, each by their shares. */
+      const got = [0n, 0n];
+      const received = async (total: bigint, when: string) => {
+        got[0] += await claimAll(vault, e.trader); got[1] += await claimAll(vault, e.alice);
+        near(got[0], (total * mine) / all, 10n, `the trader, ${when}`);
+        near(got[1], (total * 10n * X18) / all, 10n, `alice, ${when}`);
+      };
+      beforeEach(() => { got.fill(0n); });
+      /** Neither settlements nor retries bring more, for days. Nothing is lost meanwhile. */
+      const waits = async () => {
+        for (let i = 0; i < 3; i++) {
+          await e.networkHelpers.time.increase(DAY); await e.nado.write.tick();
+          await reverts(vault.write.retryWithdrawal(as(e.mallory)), "NothingToWithdraw");
+          await e.settle(vault);
+        }
+        assert.equal(await vault.read.status(), Status.Active);
+        near(await vault.read.nav(), 17n * U, 5n);
+        await received(cash - 10n * U, "waiting");
+      };
+
+      it("the first settlement pays all but 10; the rest is paid at the first settlement after the trader closes, less the 7", async () => {
+        await received(cash - 10n * U, "at once");
+        await waits();
+        await vault.write.closeVault(as(e.trader));
+        await e.settle(vault);
+        assert.equal(await vault.read.status(), Status.Closed);
+        await received(cash, "closed");
+        assert.equal(await vault.read.totalSupply(), 0n);
+      });
+
+      it("if the fee is 1 again by then, the 7 are fetched first, and everybody is paid one settlement later", async () => {
+        await waits();
+        await e.nado.write.setSlowModeFee([U]);
+        await waits(); // 7 is too little to move while the vault is open, whatever the fee
+        await vault.write.closeVault(as(e.trader));
+        await e.settle(vault);
+        assert.equal(await vault.read.status(), Status.Closing);
+        await e.settle(vault);
+        assert.equal(await vault.read.status(), Status.Closed);
+        await received(cash + 6n * U, "closed");
+      });
+
+      it("only the trader can close it; without the trader it ends when there is enough on Nado to be worth a withdrawal", async () => {
+        await waits();
+        for (const w of [e.alice, e.keeper, e.guardian]) await reverts(vault.write.closeVault(as(w)), "Unauthorized");
+        await e.networkHelpers.time.increase(8 * DAY); await e.nado.write.tick();
+        await reverts(vault.write.linkEmergencySigner([addr(e.relay)], as(e.guardian)), "NotOverdue"); // there is no position to close
+        await reverts(vault.write.triggerDrawdownStop(as(e.mallory)), "NotTriggered");
+        // Anybody can add money to the vault's account on Nado
+        await e.usdt.write.approve([e.nado.address, 5n * U], as(e.mallory));
+        await e.nado.write.depositCollateralWithReferral([sub, 0, 5n * U, "-1"], as(e.mallory));
+        await e.nado.write.processAll();
+        await vault.write.retryWithdrawal(as(e.mallory));
+        await e.nado.write.processAll();
+        await e.settle(vault);
+        assert.equal(await vault.read.pendingRedeem([addr(e.alice)]), 0n);
+        assert.equal(await vault.read.status(), Status.Active);
+        const total = cash + 12n * U - 7n * U, paid = (await claimAll(vault, e.trader)) + (await claimAll(vault, e.alice)) + got[0] + got[1];
+        assert.ok(paid <= total && paid > (total * 98n) / 100n, `${paid} of ${total}`); // a hundredth of the last payment stays: the fee is more than a tenth of it
+      });
+    });
+
+    it("what was written off comes home to those who still hold shares, once the fee is low again", async () => {
+      await wreck(5n, 4n, [e.trader, e.alice]);
+      await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Closed);
+      const nav: bigint = await vault.read.nav();
+      near(nav, 4n * U, 20_000n); // bob's third of 12
+      await e.networkHelpers.time.increase(HOUR); await e.nado.write.tick();
+      await reverts(vault.write.retryWithdrawal(as(e.mallory)), "NothingToWithdraw");
+      await e.nado.write.setSlowModeFee([U]);
+      await vault.write.retryWithdrawal(as(e.mallory));
+      await e.nado.write.processAll();
+      assert.equal(await vault.read.nav(), nav + 3n * U);
+      await vault.write.requestRedeem([1000n * X18], as(e.bob));
+      near(await claimAll(vault, e.bob), nav + 3n * U, 5n);
+    });
+  });
+
+  describe("the last exits of a closing vault", () => {
+    const people = () => [e.trader, e.alice, e.bob];
+    /** Everything the vault still pays, by person. */
+    async function finish() {
+      for (let i = 0; i < 4 && (await vault.read.status()) !== Status.Closed; i++) await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Closed);
+      const got: bigint[] = [];
+      for (const w of people()) {
+        assert.equal(await vault.read.pendingRedeem([addr(w)]), 0n);
+        got.push(await claimAll(vault, w));
+      }
+      return got;
+    }
+
+    it("in one batch: everybody is paid, the vault is empty and Closed", async () => {
+      await vault.write.closeVault(as(e.trader));
+      for (const w of people()) await vault.write.requestRedeem([await vault.read.balanceOf([addr(w)])], as(w));
+      await e.settle(vault, { process: false });
+      await drop();
+      await retry();
+      await e.nado.write.processAll();
+      assert.equal(await vault.read.receivable([RAW]), 2n * U);
+      const got = await finish();
+      const whole = [1003n, 1000n, 1000n];
+      got.forEach((x, i) => near(x, whole[i] * U - (2n * U * whole[i]) / 3003n, 3n, `${i}`));
+      assert.equal(await vault.read.totalSupply(), 0n);
+      assert.ok((await e.usdt.read.balanceOf([vault.address])) <= 5n);
+    });
+
+    it("in several batches: the first pays the fees, and the last one, asked for after the cutoff, is paid with it", async () => {
+      await vault.write.closeVault(as(e.trader));
+      await vault.write.requestRedeem([1000n * X18], as(e.alice));
+      await e.settle(vault, { process: false });
+      await drop();
+      await vault.write.requestRedeem([1000n * X18], as(e.bob));
+      await e.networkHelpers.time.increaseTo((await vault.read.epochTimes())[0]);
+      await vault.write.requestRedeem([1003n * X18], as(e.trader));
+      await retry();
+      await e.nado.write.processAll();
+      assert.equal(await vault.read.receivable([RAW]), 2n * U);
+      await still(PRICE, "arrived");
+      const got = await finish();
+      [1003n, 998n, 1000n].forEach((x, i) => near(got[i], x * U, 3n, `${i}`));
+      assert.ok((await e.usdt.read.balanceOf([vault.address])) <= 5n);
+    });
+
+    it("in several batches behind a tiny one, which covers a tenth of its payment", async () => {
+      await vault.write.requestRedeem([5n * X18], as(e.alice));
+      await e.settle(vault); // 2 are paid, 3 wait
+      await vault.write.closeVault(as(e.trader));
+      await vault.write.requestRedeem([1000n * X18], as(e.bob));
+      await e.settle(vault);
+      assert.equal(await vault.read.receivable([RAW]), U);
+      await vault.write.requestRedeem([995n * X18], as(e.alice));
+      await vault.write.requestRedeem([1003n * X18], as(e.trader));
+      const got = await finish();
+      const all = got.reduce((sum, x) => sum + x, 0n);
+      near(all, 3002n * U, 200n); // all but Nado's fee
+      near(got[0], (1003n * (3000n * U + (3n * U) / 10n)) / 3001n, 200n);
+      assert.ok((await e.usdt.read.balanceOf([vault.address])) <= 200n);
+    });
+
+    it("when the fees are more than a tenth of all there is", async () => {
+      const one = await e.activeVault({ performanceFeeBps: 0, seedAssets: 100n * U }, { tradingKey: addr(e.relay), setupKey: addr(e.mallory), setupWallet: e.mallory });
+      ({ vault, sub } = one);
+      await vault.write.closeVault(as(e.trader));
+      await vault.write.requestRedeem([98n * X18], as(e.trader));
+      await e.settle(vault, { process: false });
+      for (let i = 0; i < 11; i++) { await drop(); await retry(e.mallory); } // the vault pays the first 10, mallory the last 2
+      await e.nado.write.processAll();
+      assert.equal(await vault.read.receivable([RAW]), 10n * U, "what mallory paid is not owed by anybody");
+      const cash: bigint = (await e.usdt.read.balanceOf([vault.address])) - (await vault.read.reservedAssets());
+      assert.equal(cash, 87n * U);
+      const got = (await finish())[0] - U; // paid at once
+      // 87 and the tenth of it that is owed are shared out, less a tenth: a hundredth stays behind, for want of anybody to have it
+      near(got, (cash * 11n * 9n) / 100n, 3n);
+      assert.equal(await vault.read.totalSupply(), 0n);
+      near(await vault.read.nav(), cash / 100n, 3n);
+    });
+
+    it("with a performance fee taken in the very last settlement", async () => {
+      const one = await e.activeVault({ performanceFeeBps: 2500 }, { tradingKey: addr(e.relay), setupKey: addr(e.mallory), setupWallet: e.mallory });
+      ({ vault, sub } = one);
+      await vault.write.closeVault(as(e.trader));
+      await vault.write.requestRedeem([1003n * X18], as(e.trader));
+      await e.settle(vault, { process: false });
+      await e.usdt.write.transfer([vault.address, 400n * U], as(e.mallory)); // a profit that is already here
+      await e.nado.write.processAll();
+      await e.settle(vault);
+      assert.equal(await vault.read.status(), Status.Closed);
+      let out = await claimAll(vault, e.trader);
+      for (const w of [e.trader, e.treasury]) {
+        await vault.write.requestRedeem([await vault.read.balanceOf([addr(w)])], as(w));
+        out += await claimAll(vault, w);
+      }
+      near(out, 1402n * U, 10n);
+      assert.ok((await e.usdt.read.balanceOf([vault.address])) <= 10n);
+    });
   });
 });
 
@@ -816,6 +1362,16 @@ describe("caps, access and the trader's own share", () => {
 
 describe("markets", () => {
   const all = { allMarkets: true, allowedProducts: [] as number[] };
+  /** Equity on Nado when `withdrawn` was asked for: `nav()` without the vault's cash and without the fee of that withdrawal, which the
+   * redeemers still owe and which is in no balance. */
+  const onNadoBefore = async (vault: any, withdrawn: bigint) => {
+    const owed = await vault.read.receivable([RAW]);
+    assert.equal(owed, U);
+    const equity = (await vault.read.nav()) - owed + (await vault.read.reservedAssets()) - (await e.usdt.read.balanceOf([vault.address]));
+    const { result } = await e.nado.simulate.getHealth([subaccountOf(vault.address), 2]); // the same, asked from Nado itself
+    assert.equal(equity, BigInt(result) / 10n ** 12n);
+    return equity + withdrawn;
+  };
   /** Perp market with a 5% haircut. */
   const list = (id: number, price: bigint) => e.nado.write.addMarket([id, "0x0000000000000000000000000000000000000000", true, price, 95n * 10n ** 16n, 105n * 10n ** 16n]);
 
@@ -871,7 +1427,7 @@ describe("markets", () => {
       await vault.write.requestRedeem([1000n * X18], as(e.alice));
       const r = await e.settle(vault);
       const [log] = parseEventLogs({ abi: vault.abi, logs: r.logs, eventName: "WithdrawalSubmitted" }) as any;
-      const onNado = (await vault.read.nav()) + (await vault.read.reservedAssets()) + log.args.assets - (await e.usdt.read.balanceOf([vault.address]));
+      const onNado = await onNadoBefore(vault, log.args.assets);
       near(log.args.assets, onNado - 2400n * U, 5n); // 12,000 / 5
       assert.ok(log.args.assets < 620n * U);
     });
@@ -885,7 +1441,7 @@ describe("markets", () => {
     await vault.write.tightenRisk([100, true, []], as(e.trader));
     const r = await e.settle(vault);
     const [log] = parseEventLogs({ abi: vault.abi, logs: r.logs, eventName: "WithdrawalSubmitted" }) as any;
-    const onNado = (await vault.read.nav()) + (await vault.read.reservedAssets()) + log.args.assets - (await e.usdt.read.balanceOf([vault.address]));
+    const onNado = await onNadoBefore(vault, log.args.assets);
     near(log.args.assets, onNado - 1500n * U, 5n); // 5 of haircut left, taken as 500
   });
 
@@ -899,7 +1455,7 @@ describe("markets", () => {
     await vault.write.tightenRisk([100, true, []], as(e.trader)); // 1x: 1000 of margin stays, and not 600
     const r = await e.settle(vault);
     const [log] = parseEventLogs({ abi: vault.abi, logs: r.logs, eventName: "WithdrawalSubmitted" }) as any;
-    const onNado = (await vault.read.nav()) + (await vault.read.reservedAssets()) + log.args.assets - (await e.usdt.read.balanceOf([vault.address]));
+    const onNado = await onNadoBefore(vault, log.args.assets);
     near(log.args.assets, onNado - 1000n * U, 5n);
     await e.networkHelpers.time.increase(3 * DAY);
     await e.settle(vault);

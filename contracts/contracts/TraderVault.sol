@@ -16,8 +16,10 @@ import {Account, NadoLib} from "./nado/NadoLib.sol";
 
 /// @notice One trader's vault. Holds a Nado subaccount and issues shares of it.
 ///
-/// Accounting: NAV = Nado equity + own cash, where own cash is the USDT0 balance minus `_reserved`
-/// (deposits waiting for their epoch and assets already owed to accounts).
+/// Accounting: NAV = Nado equity + own cash + receivables. Own cash is the USDT0 balance minus `_reserved`
+/// (deposits waiting for their epoch and assets already owed to accounts). Receivables are a deposit on its
+/// way to Nado and the withdrawal fees that redeemers still have to give back: without the latter the price
+/// would dip until they are paid, and they would bear a part of their fee twice.
 ///
 /// Redemptions are priced only against cash that is already here. `settle` pays what it can and
 /// queues a Nado withdrawal for the rest; those shares stay outstanding and are priced by a later
@@ -67,7 +69,7 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
     /// @dev Cash kept for slow-mode fees: topped up to the first, never spent on redemptions below the second
     uint256 private constant FEE_RESERVE = 12e6;
     uint256 private constant MIN_CASH = 10e6;
-    /// @dev Equity not worth a withdrawal fee when closing
+    /// @dev Equity not worth a withdrawal fee when closing; Nado's fee instead if that is higher
     uint256 private constant DUST = 2e6;
 
     uint256 private constant BPS = 10_000;
@@ -372,14 +374,16 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
         Account memory a = _readAccount();
         uint256 cash = _cash();
         uint256 supply = totalSupply();
-        if (status == Status.Active && (halted || _isBreached(_price(a.equity + cash, supply)))) {
+        if (status == Status.Active && (halted || _isBreached(_price(_withReceivables(a.equity + cash), supply)))) {
             _setStatus(Status.Closing);
         }
         bool closing = status == Status.Closing;
-        bool last = closing && a.flat && a.initial <= DUST;
+        uint256 fee = _slowModeFee();
+        // Never above MIN_CASH, which closing sets free: a passing or wrong fee must not write off more.
+        bool last = closing && a.flat && a.initial <= Math.min(Math.max(DUST, fee), MIN_CASH);
         if (last) a.equity = 0; // not worth the fee to withdraw, so not paid out either
 
-        uint256 nav_ = a.equity + cash;
+        uint256 nav_ = _withReceivables(a.equity + cash);
         uint256 feeShares = halted ? 0 : _chargeFee(nav_, supply);
         supply += feeShares;
         uint64 epoch = _epoch;
@@ -393,7 +397,8 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
 
         // Underwater with positions still open: wait. Paying now would fix a near-zero price for good.
         if (a.equity != 0 || a.flat) {
-            uint256 keep = a.flat && a.initial <= DUST ? 0 : MIN_CASH;
+            // Before closing, a raised fee frees nothing: the first to leave would get cash for equity that is lost later.
+            uint256 keep = last || (a.flat && a.initial <= DUST) ? 0 : MIN_CASH;
             (uint256 burned, uint256 spent) =
                 _redemptions.pay(cash > keep ? cash - keep : 0, nav_ + 1, supply + VIRTUAL_SHARES);
             _reserved += spent;
@@ -406,7 +411,7 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
         if (last && _redemptions.queuedShares == 0) {
             _setStatus(Status.Closed);
         } else if (closing || _redemptions.queuedShares != 0) {
-            _withdraw(a, cash, nav_, supply);
+            if (cash >= fee) _withdraw(a, cash, nav_, supply, fee);
         } else if (cash >= FEE_RESERVE + MIN_MOVE) {
             _nadoDeposit(cash - FEE_RESERVE);
         }
@@ -419,10 +424,9 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
         if (_isQueued(_lastTx)) revert InFlight();
         if (block.timestamp < _lastWithdrawAt + RETRY_INTERVAL) revert NotReady();
         if (!_isHalted()) _requireFresh();
-        _takeFee();
         Account memory a = _readAccount();
         uint256 cash = _cash();
-        if (!_withdraw(a, cash, a.equity + cash, totalSupply())) revert NothingToWithdraw();
+        if (!_withdraw(a, cash, _withReceivables(a.equity + cash), totalSupply(), _slowModeFee())) revert NothingToWithdraw();
     }
 
     function triggerDrawdownStop() external nonReentrant {
@@ -525,11 +529,9 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
         _mint(address(this), shares);
     }
 
-    /// @dev Queues one Nado withdrawal if it is needed, possible and worth the fee.
-    function _withdraw(Account memory a, uint256 cash, uint256 nav_, uint256 supply) private returns (bool) {
-        uint256 fee = _slowModeFee();
-        if (cash < fee) return false;
-
+    /// @dev Queues one Nado withdrawal if it is needed, possible and worth the fee. Whoever waits first owes the
+    /// vault that fee, unless the caller pays it because `cash` is less.
+    function _withdraw(Account memory a, uint256 cash, uint256 nav_, uint256 supply, uint256 fee) private returns (bool) {
         uint256 want;
         uint256 limit = a.flat ? a.initial : a.initial * 9 / 10; // a price move must not void it
         if (status == Status.Closed || (status == Status.Closing && a.flat)) {
@@ -551,7 +553,7 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
         uint256 amount = Math.min(want, limit);
         if (amount <= fee || (amount < want && amount < MIN_MOVE)) return false;
 
-        uint256 epoch = _redemptions.chargeHead(fee, _epoch);
+        uint256 epoch = _redemptions.chargeHead(_takeFee() ? 0 : fee, _epoch);
         _lastWithdrawAt = uint64(block.timestamp);
         _nadoWithdraw(_sub(), amount);
         emit WithdrawalSubmitted(epoch, amount);
@@ -651,9 +653,10 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
     }
 
     /// @dev Nado's fee comes from the vault's cash, or from the caller when the vault has none.
-    function _takeFee() private {
+    function _takeFee() private returns (bool fromCaller) {
         uint256 fee = _slowModeFee();
-        if (_cash() < fee) quote.safeTransferFrom(msg.sender, address(this), fee);
+        fromCaller = _cash() < fee;
+        if (fromCaller) quote.safeTransferFrom(msg.sender, address(this), fee);
     }
 
     function _isBreached(uint256 price) private view returns (bool) {
@@ -664,10 +667,13 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
         return quote.balanceOf(address(this)) - _reserved;
     }
 
-    /// @dev Includes a deposit still in Nado's queue, so the price does not dip while it travels.
-    /// Equity left on Nado after closing is not counted: it cannot be paid until it is withdrawn.
+    /// @dev Equity left on Nado after closing is not counted: it cannot be paid until it is withdrawn.
     function _liveNav() private returns (uint256) {
-        return status == Status.Closed ? _cash() : _readAccount().equity + _depositInFlight() + _cash();
+        return status == Status.Closed ? _cash() : _withReceivables(_readAccount().equity + _cash());
+    }
+
+    function _withReceivables(uint256 balances) private view returns (uint256) {
+        return balances + receivable(balances);
     }
 
     function _price(uint256 nav_, uint256 supply) private pure returns (uint256) {
@@ -710,7 +716,7 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
     }
 
     function nav() public view returns (uint256) {
-        return status == Status.Closed ? _cash() : NadoLib.equityView(_nado(), _sub()) + _depositInFlight() + _cash();
+        return status == Status.Closed ? _cash() : _withReceivables(NadoLib.equityView(_nado(), _sub()) + _cash());
     }
 
     function sharePrice() external view returns (uint256) {
@@ -785,9 +791,11 @@ contract TraderVault is ERC20, NadoAccount, ReentrancyGuardTransient, ITraderVau
         return _isQueued(_lastTx);
     }
 
-    /// @notice USDT0 on its way to Nado: part of `nav()`, but in no balance yet.
-    function depositInFlight() external view returns (uint256) {
-        return _depositInFlight();
+    /// @notice Part of `nav()` that is in no balance: a deposit on its way to Nado, and the withdrawal fees that
+    /// waiting redeemers will give back.
+    /// @param balances Nado equity plus own cash. Prices the waiting shares, whose fees are capped at a tenth of them.
+    function receivable(uint256 balances) public view returns (uint256) {
+        return _depositInFlight() + _redemptions.feesOwed(balances + 1, totalSupply() + VIRTUAL_SHARES);
     }
 
     /// @notice Oldest redemption batch not fully paid; `maturedAt` is 0 if there is none.
