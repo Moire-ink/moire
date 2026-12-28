@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" role="img" aria-label="Depositors give USDT0 to a TraderVault and get shares. The vault keeps collateral in Nado's contracts on Ink. The trader sends signed intents to the relay, which checks them and sends signed orders to Nado's order book. Fills change the vault's positions. The relay's keeper settles the vault each round.">
+  <defs>
+    <linearGradient id="p" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3b2aa0"/><stop offset="1" stop-color="#1b1445"/></linearGradient>
+    <radialGradient id="g" cx=".5" cy=".5" r=".75"><stop offset="0" stop-color="#17112f"/><stop offset="1" stop-color="#0b0b0d"/></radialGradient>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1 9 5 1 9" fill="none" stroke="#a693ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #fff; text-anchor: middle }
+    .t { font-size: 27px; font-weight: 600 } .s { font-size: 20px; fill: #bdb6d6 } .l { font-size: 20px; fill: #d6cffa } .z { font-size: 17px; font-weight: 600; letter-spacing: 2px; fill: #8d83b5; text-anchor: start }
+    .b { fill: #15131f; stroke: #3f3866; stroke-width: 1.5 } .m { fill: url(#p); stroke: #7c5cff; stroke-width: 1.5 } .r { fill: none; stroke: #322d4d; stroke-width: 1.5; stroke-dasharray: 5 7 } .w { fill: none; stroke: #a693ff; stroke-width: 2.2 }
+  </style>
+  <rect width="1200" height="600" rx="18" fill="url(#g)"/>
+  <rect class="r" x="430" y="34" width="740" height="222" rx="20"/><text class="z" x="454" y="68">ON INK</text>
+  <rect class="r" x="430" y="342" width="340" height="224" rx="20"/><text class="z" x="454" y="376">BACKEND</text>
+
+  <rect class="b" x="30" y="96" width="210" height="120" rx="60"/><text class="t" x="135" y="165">Depositor</text>
+  <rect class="b" x="30" y="414" width="210" height="120" rx="60"/><text class="t" x="135" y="483">Trader</text>
+  <rect class="m" x="454" y="86" width="292" height="140" rx="16"/><text class="t" x="600" y="146">TraderVault</text><text class="s" x="600" y="182">shares, price, exits</text>
+  <rect class="m" x="454" y="394" width="292" height="150" rx="16"/><text class="t" x="600" y="444">Relay</text><text class="s" x="600" y="480">checks and signs orders,</text><text class="s" x="600" y="508">looks after exits and stops</text>
+  <rect class="b" x="916" y="86" width="230" height="140" rx="16"/><text class="t" x="1031" y="146">Nado contracts</text><text class="s" x="1031" y="182">collateral, positions</text>
+  <rect class="b" x="916" y="394" width="230" height="150" rx="16"/><text class="t" x="1031" y="462">Nado</text><text class="s" x="1031" y="496">order book</text>
+
+  <path class="w" d="M250 156H444" marker-start="url(#a)" marker-end="url(#a)"/><text class="l" x="335" y="138">USDT0 in</text><text class="l" x="335" y="188">shares out</text>
+  <path class="w" d="M250 474H444" marker-end="url(#a)"/><text class="l" x="335" y="456">signed intent</text>
+  <path class="w" d="M756 156H906" marker-start="url(#a)" marker-end="url(#a)"/><text class="l" x="831" y="138">collateral</text>
+  <path class="w" d="M756 474H906" marker-end="url(#a)"/><text class="l" x="836" y="456">signed order</text>
+  <path class="w" d="M600 384V236" marker-end="url(#a)"/><text class="l" x="694" y="306">settles each round</text>
+  <path class="w" d="M1031 384V236" marker-end="url(#a)"/><text class="l" x="1060" y="306">fills</text>
+</svg>

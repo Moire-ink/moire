@@ -24,25 +24,7 @@ The trader never holds a key to the account. They sign what they want to do, and
 
 ## How it works
 
-```mermaid
-flowchart LR
-    D([Depositor]) -- "USDT0 in, shares out" --> V
-    T([Trader]) -- "signed order intent" --> R
-    subgraph Ink
-        V[TraderVault<br/>shares, NAV, fees, exits]
-        N[Nado contracts<br/>collateral, positions]
-    end
-    subgraph Backend
-        R[Relay<br/>risk checks, signing]
-        K[Keeper<br/>pricing, exits, stops]
-    end
-    X[Nado order book]
-    V <-- "collateral" --> N
-    R -- "signed order" --> X
-    X -- "fills" --> N
-    K -- "settle" --> V
-    K -- "reduce to pay exits" --> X
-```
+<img src="assets/how-it-works.svg" width="100%" alt="Depositors give USDT0 to a TraderVault on Ink and get shares. The vault keeps its collateral in Nado's contracts. The trader sends signed intents to the relay, which checks them and sends signed orders to Nado's order book. The relay also settles the vault each round.">
 
 - **One vault, one Nado account.** The vault contract owns the account. Withdrawals from Nado can only arrive at the vault.
 - **Deposits and exits are priced in rounds** of at least 30 minutes, from the balances and prices in Nado's own contracts. Nobody can send in a price.
